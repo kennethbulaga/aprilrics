@@ -174,7 +174,7 @@ pub fn parse_lrc(lrc: &str) -> Vec<LyricLine> {
             continue;
         }
 
-        let text = rest.trim().to_owned();
+        let text = strip_inline_lrc_tags(rest.trim());
         for time_ms in timestamps {
             lines.push(LyricLine {
                 time_ms,
@@ -222,66 +222,291 @@ pub fn effective_sing_span_ms(raw_span_ms: u64, max_tail_ms: u64) -> u64 {
     }
 }
 
-/// Splits a long lyric line into balanced phrases that fit within `max_chars`.
-///
-/// Prefers natural punctuation/clause breaks (`,`, `;`, `?`, `!`, `—`) near the
-/// balanced midpoint before falling back to word boundaries, avoiding orphan words.
+/// Visual column width of a single Unicode character (East Asian Wide / Emoji = 2,
+/// combining/zero-width = 0, Latin/standard = 1).
 #[must_use]
-pub fn split_into_phrases(line: &str, max_chars: usize) -> Vec<String> {
+pub fn char_display_width(c: char) -> usize {
+    match c {
+        '\u{0300}'..='\u{036F}'
+        | '\u{200B}'..='\u{200F}'
+        | '\u{FE00}'..='\u{FE0F}'
+        | '\u{FEFF}' => 0,
+        '\u{1100}'..='\u{115F}'
+        | '\u{2E80}'..='\u{A4CF}'
+        | '\u{AC00}'..='\u{D7A3}'
+        | '\u{F900}'..='\u{FAFF}'
+        | '\u{FE10}'..='\u{FE6F}'
+        | '\u{FF00}'..='\u{FF60}'
+        | '\u{FFE0}'..='\u{FFE6}'
+        | '\u{1F300}'..='\u{1FAFF}'
+        | '\u{20000}'..='\u{3FFFD}' => 2,
+        _ => 1,
+    }
+}
+
+/// Visual column width of a string, accounting for wide CJK/Kana/Hangul/Emoji glyphs.
+#[must_use]
+pub fn display_width(s: &str) -> usize {
+    s.chars().map(char_display_width).sum()
+}
+
+/// Estimates the vocal duration weight of a lyric phrase using syllable counts
+/// (vowel clusters + CJK/Kana/Hangul glyphs) plus punctuation breath pauses.
+#[must_use]
+pub fn phrase_vocal_weight(phrase: &str) -> f32 {
+    let mut weight = 0.0f32;
+    for word in phrase.split_whitespace() {
+        let mut word_syllables = 0u32;
+        let mut prev_vowel = false;
+        let mut latin_letters = 0u32;
+        let mut ends_with_e = false;
+
+        for c in word.chars() {
+            if matches!(
+                c,
+                '\u{2E80}'..='\u{A4CF}' | '\u{AC00}'..='\u{D7A3}' | '\u{F900}'..='\u{FAFF}'
+            ) {
+                weight += 1.15;
+                prev_vowel = false;
+            } else if c.is_ascii_alphabetic() {
+                latin_letters += 1;
+                let lower = c.to_ascii_lowercase();
+                let is_vowel = matches!(lower, 'a' | 'e' | 'i' | 'o' | 'u' | 'y');
+                if is_vowel && !prev_vowel {
+                    word_syllables += 1;
+                }
+                prev_vowel = is_vowel;
+                ends_with_e = lower == 'e';
+            } else {
+                prev_vowel = false;
+                if matches!(c, ',' | ';' | '—' | '–' | '、' | '，') {
+                    weight += 0.85;
+                } else if matches!(c, '.' | '!' | '?' | '。' | '！' | '？') {
+                    weight += 1.25;
+                }
+            }
+        }
+
+        if latin_letters > 0 {
+            if ends_with_e && word_syllables > 1 {
+                word_syllables -= 1;
+            }
+            #[allow(clippy::cast_precision_loss)]
+            {
+                weight += word_syllables.max(1) as f32;
+            }
+        }
+    }
+
+    weight.max(1.0)
+}
+
+/// Estimates natural singing duration (ms) for a lyric line based on its vocal weight.
+/// Used to detect unannotated instrumental breaks (e.g., guitar solos with no blank LRC line).
+#[must_use]
+pub fn estimated_sing_duration_ms(line: &str) -> u64 {
+    let weight = phrase_vocal_weight(line);
+    #[allow(clippy::cast_possible_truncation, clippy::cast_sign_loss)]
+    let ms = (weight * 380.0).clamp(2_200.0, 8_500.0) as u64;
+    ms
+}
+
+/// Splits a long lyric line into balanced phrases that fit within `max_cols` display columns
+/// using Knuth-Plass-style dynamic programming.
+///
+/// Minimizes length raggedness while rewarding punctuation/conjunction boundaries and
+/// penalizing dangling articles/pronouns/prepositions (Netflix/BBC subtitle rules),
+/// and gracefully handles space-free CJK/Kana/Hangul lines.
+#[must_use]
+pub fn split_into_phrases(line: &str, max_cols: usize) -> Vec<String> {
     let trimmed = line.trim();
     if trimmed.is_empty() {
         return Vec::new();
     }
 
-    let total_chars = trimmed.chars().count();
-    let max_chars = max_chars.max(8);
-    if total_chars <= max_chars {
+    let max_cols = max_cols.max(8);
+    let total_width = display_width(trimmed);
+    if total_width <= max_cols {
         return vec![trimmed.to_owned()];
     }
 
-    let num_chunks = total_chars.div_ceil(max_chars);
-    let balanced_target = total_chars.div_ceil(num_chunks).min(max_chars);
-    let clause_min = (balanced_target * 2) / 3;
-
-    let mut phrases = Vec::with_capacity(num_chunks);
-    let mut current = String::new();
-    let mut current_len = 0usize;
-
-    for word in trimmed.split_whitespace() {
-        let word_len = word.chars().count();
-        let sep_len = usize::from(!current.is_empty());
-
-        let ends_clause = current
-            .chars()
-            .last()
-            .is_some_and(|c| matches!(c, ',' | ';' | '!' | '?' | '—' | '–'));
-
-        if !current.is_empty()
-            && (current_len + sep_len + word_len > max_chars
-                || (ends_clause && current_len >= clause_min && phrases.len() + 1 < num_chunks)
-                || (current_len >= balanced_target && phrases.len() + 1 < num_chunks))
-        {
-            phrases.push(std::mem::take(&mut current));
-            current_len = 0;
+    // Tokenize into words, breaking oversized space-free tokens (e.g. CJK) into char tokens.
+    let mut tokens: Vec<(String, usize, bool)> = Vec::new();
+    for (word_idx, word) in trimmed.split_whitespace().enumerate() {
+        let w = display_width(word);
+        if w <= max_cols {
+            tokens.push((word.to_owned(), w, word_idx > 0));
+        } else {
+            for (char_idx, ch) in word.chars().enumerate() {
+                let mut s = String::new();
+                s.push(ch);
+                tokens.push((s, char_display_width(ch).max(1), word_idx > 0 && char_idx == 0));
+            }
         }
-
-        if !current.is_empty() {
-            current.push(' ');
-            current_len += 1;
-        }
-        current.push_str(word);
-        current_len += word_len;
     }
 
-    if !current.is_empty() {
-        phrases.push(current);
+    let n = tokens.len();
+    if n <= 1 {
+        return vec![trimmed.to_owned()];
     }
 
-    phrases
+    let num_chunks = total_width.div_ceil(max_cols);
+    #[allow(clippy::cast_precision_loss)]
+    let target = (total_width as f32) / (num_chunks as f32);
+    let min_orphan_cols = (max_cols / 3).max(6);
+
+    let mut dp = vec![f32::INFINITY; n + 1];
+    let mut prev = vec![0usize; n + 1];
+    dp[0] = 0.0;
+
+    for i in 1..=n {
+        let mut chunk_w = 0usize;
+        for j in (0..i).rev() {
+            let sep = usize::from(j < i - 1 && tokens[j + 1].2);
+            chunk_w += tokens[j].1 + sep;
+
+            if chunk_w > max_cols && j < i - 1 {
+                break;
+            }
+            if !dp[j].is_finite() {
+                continue;
+            }
+
+            #[allow(clippy::cast_precision_loss)]
+            let diff = (chunk_w as f32) - target;
+            let mut cost = dp[j] + diff * diff + 18.0;
+
+            if i < n {
+                cost += boundary_linguistic_cost(&tokens[i - 1].0, &tokens[i].0);
+            } else if chunk_w < min_orphan_cols {
+                cost += 24.0;
+            }
+
+            if cost < dp[i] {
+                dp[i] = cost;
+                prev[i] = j;
+            }
+        }
+    }
+
+    let mut ranges = Vec::with_capacity(num_chunks);
+    let mut end = n;
+    while end > 0 {
+        let start = prev[end];
+        ranges.push((start, end));
+        end = start;
+    }
+    ranges.reverse();
+
+    ranges
+        .into_iter()
+        .map(|(start, end)| {
+            let mut phrase = String::new();
+            for (offset, (tok, _, needs_space)) in tokens[start..end].iter().enumerate() {
+                if offset > 0 && *needs_space {
+                    phrase.push(' ');
+                }
+                phrase.push_str(tok);
+            }
+            phrase
+        })
+        .collect()
+}
+
+/// Linguistic break cost between `left_word` (end of phrase) and `right_word` (start of next).
+fn boundary_linguistic_cost(left_word: &str, right_word: &str) -> f32 {
+    let mut cost = 0.0f32;
+
+    if left_word.chars().last().is_some_and(|c| {
+        matches!(
+            c,
+            ',' | ';' | '!' | '?' | '—' | '–' | '.' | ':' | '、' | '。' | '，' | '！' | '？'
+        )
+    }) {
+        cost -= 32.0;
+    }
+
+    let right_clean = right_word
+        .trim_start_matches(['"', '\'', '(', '[', '“', '‘'])
+        .to_ascii_lowercase();
+    if matches!(
+        right_clean.as_str(),
+        "and"
+            | "but"
+            | "or"
+            | "so"
+            | "yet"
+            | "because"
+            | "'cause"
+            | "cause"
+            | "when"
+            | "while"
+            | "where"
+            | "if"
+            | "though"
+            | "until"
+            | "before"
+            | "after"
+            | "with"
+            | "without"
+            | "from"
+            | "into"
+    ) {
+        cost -= 14.0;
+    }
+
+    let left_clean = left_word
+        .trim_end_matches(|c: char| !c.is_ascii_alphanumeric() && c != '\'')
+        .to_ascii_lowercase();
+    if matches!(
+        left_clean.as_str(),
+        "the"
+            | "a"
+            | "an"
+            | "my"
+            | "your"
+            | "his"
+            | "her"
+            | "our"
+            | "their"
+            | "this"
+            | "that"
+            | "these"
+            | "those"
+            | "i"
+            | "i'm"
+            | "we"
+            | "you"
+            | "he"
+            | "she"
+            | "they"
+            | "to"
+            | "of"
+            | "in"
+            | "on"
+            | "at"
+            | "for"
+            | "by"
+            | "don't"
+            | "can't"
+            | "won't"
+            | "didn't"
+            | "is"
+            | "are"
+            | "was"
+            | "were"
+            | "have"
+            | "has"
+            | "had"
+    ) {
+        cost += 28.0;
+    }
+
+    cost
 }
 
 /// Selects the active phrase index and text for `progress` (`0.0..=1.0`),
-/// weighting each phrase's duration proportionally to its character count.
+/// weighting each phrase's duration proportionally to its estimated syllable + pause weight.
 #[must_use]
 pub fn select_phrase(phrases: &[String], progress: f32) -> Option<(usize, &str)> {
     if phrases.is_empty() {
@@ -291,16 +516,12 @@ pub fn select_phrase(phrases: &[String], progress: f32) -> Option<(usize, &str)>
         return Some((0, phrases[0].as_str()));
     }
 
-    let total_weight: usize = phrases.iter().map(|p| p.chars().count().max(1)).sum();
-    #[allow(clippy::cast_precision_loss)]
-    let target = progress.clamp(0.0, 0.9999) * (total_weight as f32);
+    let total_weight: f32 = phrases.iter().map(|p| phrase_vocal_weight(p)).sum();
+    let target = progress.clamp(0.0, 0.9999) * total_weight;
 
     let mut accum = 0.0f32;
     for (idx, phrase) in phrases.iter().enumerate() {
-        #[allow(clippy::cast_precision_loss)]
-        {
-            accum += phrase.chars().count().max(1) as f32;
-        }
+        accum += phrase_vocal_weight(phrase);
         if target < accum {
             return Some((idx, phrase.as_str()));
         }
@@ -604,6 +825,30 @@ fn collapse_whitespace(input: &str) -> String {
     input.split_whitespace().collect::<Vec<_>>().join(" ")
 }
 
+/// Strips Enhanced LRC inline word-level timestamps (`<mm:ss.xx>` / `<mm:ss.xxx>`)
+/// while preserving normal `<...>` text that isn't a timestamp.
+fn strip_inline_lrc_tags(input: &str) -> String {
+    if !input.contains('<') {
+        return input.to_owned();
+    }
+    let mut out = String::with_capacity(input.len());
+    let mut rest = input;
+    while let Some(open_idx) = rest.find('<') {
+        out.push_str(&rest[..open_idx]);
+        let after_open = &rest[open_idx + 1..];
+        if let Some(close_idx) = after_open.find('>')
+            && parse_timestamp(&after_open[..close_idx]).is_some()
+        {
+            rest = &after_open[close_idx + 1..];
+            continue;
+        }
+        out.push('<');
+        rest = after_open;
+    }
+    out.push_str(rest);
+    collapse_whitespace(&out)
+}
+
 fn parse_timestamp(tag: &str) -> Option<u64> {
     let (mins_str, secs_part) = tag.trim().split_once(':')?;
     let mins: u64 = mins_str.parse().ok()?;
@@ -779,5 +1024,45 @@ mod tests {
         assert_eq!(effective_sing_span_ms(7_000, 9_500), 6_440);
         // Only huge instrumental tails (> max_tail_ms) are capped.
         assert_eq!(effective_sing_span_ms(18_000, 9_500), 9_500);
+    }
+
+    #[test]
+    fn dp_avoids_dangling_articles_and_splits_cjk_by_display_width() {
+        // Should break before "in" rather than stranding "the" at the end of phrase 1.
+        let line = "She was standing right there in the pouring rain";
+        let phrases = split_into_phrases(line, 30);
+        assert_eq!(phrases.len(), 2);
+        assert!(
+            !phrases[0].ends_with(" the") && !phrases[0].ends_with(" in"),
+            "expected DP to avoid dangling article/preposition, got {:?}",
+            phrases
+        );
+
+        // Space-free Japanese lyric (12 wide chars = 24 cols) split for 16-col panel.
+        let jp = "夜に駆ける僕らの物語だよ";
+        let jp_phrases = split_into_phrases(jp, 16);
+        assert_eq!(jp_phrases.len(), 2);
+        assert!(jp_phrases.iter().all(|p| display_width(p) <= 16));
+        assert_eq!(jp_phrases.concat(), jp);
+    }
+
+    #[test]
+    fn strips_enhanced_lrc_word_timestamps() {
+        let lrc = "[00:12.00] <00:12.00>Waiting <00:12.40>in <00:12.60>a <00:12.80>car";
+        let lines = parse_lrc(lrc);
+        assert_eq!(lines.len(), 1);
+        assert_eq!(lines[0].text, "Waiting in a car");
+    }
+
+    #[test]
+    fn syllable_and_pause_weighting_favors_spoken_cadence() {
+        let short_fast = "strengths"; // 9 chars, 1 syllable
+        let pause_heavy = "oh, yeah, oh"; // 12 chars, 3 syllables + 2 pauses
+        assert!(
+            phrase_vocal_weight(pause_heavy) > phrase_vocal_weight(short_fast) * 2.5,
+            "expected pause-heavy phrase ({}) to weigh much more than 1-syllable word ({})",
+            phrase_vocal_weight(pause_heavy),
+            phrase_vocal_weight(short_fast)
+        );
     }
 }

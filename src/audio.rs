@@ -21,8 +21,17 @@ const SAMPLE_RATE: f32 = 16_000.0;
 const HOP_SAMPLES: usize = 256;
 const HOP_BYTES: usize = HOP_SAMPLES * 2;
 const WINDOW_SIZE: usize = 1024;
-const BEAT_HISTORY_FRAMES: usize = 45; // ~0.72 s rolling average
-const BEAT_THRESHOLD_MULT: f32 = 1.32;
+const BEAT_HISTORY_FRAMES: usize = 45; // ~0.72 s rolling flux window
+/// Adaptive threshold multiplier: `mean + BEAT_STD_MULT * std_dev + BEAT_FLUX_FLOOR`.
+const BEAT_STD_MULT: f32 = 1.65;
+/// Minimum half-wave rectified kick-band spectral flux to ignore vinyl rumble / room noise.
+const BEAT_FLUX_FLOOR: f32 = 0.025;
+/// Minimum 50–100 Hz magnitude (~-27 dBFS) required for a genuine kick/808 onset.
+const BEAT_MIN_KICK_MAG: f32 = 0.045;
+/// Sub-bass dominance ratio: `kick_mag` must be at least this fraction of average mid/vocal magnitude.
+const BEAT_BASS_TO_MID_RATIO: f32 = 0.55;
+/// Refractory lockout (`MinIOI`) in 16 ms frames (9 frames = 144 ms, up to ~416 BPM).
+const BEAT_COOLDOWN_FRAMES: u8 = 9;
 const RETRY_DELAY: Duration = Duration::from_secs(2);
 
 /// 3 dedicated kick-drum probe frequencies in the 50–100 Hz band.
@@ -162,7 +171,8 @@ async fn run_parec_loop(output: &mut mpsc::Sender<AudioFrame>) -> Result<(), ()>
 }
 
 /// Overlapping 1024-sample Hann-windowed Goertzel analyzer with a dedicated
-/// 50–100 Hz kick-drum onset detector (`E_kick > 1.32 * E_avg`) and CAVA-style autosens.
+/// 50–100 Hz half-wave rectified spectral-flux kick detector, sub-bass vocal rejection,
+/// refractory lockout (`MinIOI`), and CAVA-style autosens.
 #[derive(Debug, Clone)]
 pub struct BandAnalyzer {
     ring: [f32; WINDOW_SIZE],
@@ -170,11 +180,14 @@ pub struct BandAnalyzer {
     hann_window: [f32; WINDOW_SIZE],
     kick_coeffs: [f32; 3],
     band_coeffs: [f32; BAR_COUNT],
-    kick_history: VecDeque<f32>,
+    prev_kick_mags: [f32; 3],
+    prev_kick_flux: f32,
+    flux_history: VecDeque<f32>,
+    beat_cooldown_frames: u8,
     band_peaks: [f32; BAR_COUNT],
     prev_mid_energy: f32,
     beat_env: f32,
-    /// Soft melodic note-onset envelope for solo piano / acoustic intros with no kick drum.
+    /// Soft melodic note-onset envelope for solo piano / vocal intros (drives bars only, not beat glow).
     melody_env: f32,
     /// Slow rolling vibe energy (`0.0..=1.0`) across ~3 seconds of playback.
     vibe_energy: f32,
@@ -217,7 +230,10 @@ impl BandAnalyzer {
             hann_window,
             kick_coeffs,
             band_coeffs,
-            kick_history: VecDeque::with_capacity(BEAT_HISTORY_FRAMES + 1),
+            prev_kick_mags: [0.0; 3],
+            prev_kick_flux: 0.0,
+            flux_history: VecDeque::with_capacity(BEAT_HISTORY_FRAMES + 1),
+            beat_cooldown_frames: 0,
             band_peaks: [0.008; BAR_COUNT],
             prev_mid_energy: 0.0,
             beat_env: 0.0,
@@ -258,37 +274,7 @@ impl BandAnalyzer {
         #[allow(clippy::cast_precision_loss)]
         let norm = 2.0 / (WINDOW_SIZE as f32);
 
-        // 1. Dedicated 50–100 Hz kick-drum band energy for beat onset detection.
-        let mut kick_energy = 0.0f32;
-        for &coeff in &self.kick_coeffs {
-            let mag = goertzel_mag(&windowed, coeff) * norm;
-            kick_energy += mag * mag;
-        }
-
-        #[allow(clippy::cast_precision_loss)]
-        let avg_kick = if self.kick_history.is_empty() {
-            kick_energy
-        } else {
-            self.kick_history.iter().sum::<f32>() / (self.kick_history.len() as f32)
-        };
-
-        let is_beat = kick_energy > 0.000_05 && kick_energy > avg_kick * BEAT_THRESHOLD_MULT;
-        if is_beat {
-            let ratio = ((kick_energy / avg_kick.max(0.000_01)) - 1.0).clamp(0.30, 1.4);
-            let target_beat = (0.50 + ratio * 0.45).clamp(0.60, 1.0);
-            self.beat_env += 0.55 * (target_beat - self.beat_env);
-        } else {
-            // Silky exponential decay (~0.90 per 16ms frame = smooth 60fps falloff).
-            self.beat_env *= 0.90;
-        }
-
-        if self.kick_history.len() >= BEAT_HISTORY_FRAMES {
-            self.kick_history.pop_front();
-        }
-        self.kick_history.push_back(kick_energy);
-
-        // 2. Per-band Goertzel magnitudes with responsive autosens (sensitive down to soft solo piano)
-        //    plus melodic note-onset detection when no kick drum is present.
+        // 1. Per-band Goertzel magnitudes (computed first so beat detection can reject vocal-dominant passages).
         let mut raw_mags = [0.0f32; BAR_COUNT];
         for (i, slot) in raw_mags.iter_mut().enumerate() {
             *slot = goertzel_mag(&windowed, self.band_coeffs[i]) * norm;
@@ -304,6 +290,9 @@ impl BandAnalyzer {
         } else {
             self.melody_env *= 0.92;
         }
+
+        // 2. Dedicated 50–100 Hz kick-drum onset detector.
+        self.update_kick_beat(&windowed, norm, mid_energy);
 
         let band_weights: [f32; BAR_COUNT] = [1.0, 0.96, 0.92, 0.88, 0.84, 0.78];
         let beat_coupling: [f32; BAR_COUNT] = [0.48, 0.42, 0.34, 0.28, 0.24, 0.20];
@@ -345,10 +334,79 @@ impl BandAnalyzer {
 
         AudioFrame {
             bars: self.smoothed,
-            beat: self.beat_env.max(self.melody_env * 0.45),
+            beat: self.beat_env,
             phase: self.phase,
             vibe,
         }
+    }
+
+    /// Detects 50–100 Hz kick/808 transients via half-wave rectified spectral flux,
+    /// variance-adaptive thresholding (`mean + C * std_dev + floor`), sub-bass vocal
+    /// rejection, and a refractory lockout (`MinIOI`).
+    fn update_kick_beat(&mut self, windowed: &[f32; WINDOW_SIZE], norm: f32, mid_energy: f32) {
+        let mut kick_mags = [0.0f32; 3];
+        let mut kick_mag = 0.0f32;
+        let mut kick_flux = 0.0f32;
+        for (i, &coeff) in self.kick_coeffs.iter().enumerate() {
+            let mag = goertzel_mag(windowed, coeff) * norm;
+            kick_mags[i] = mag;
+            kick_mag += mag;
+            kick_flux += (mag - self.prev_kick_mags[i]).max(0.0);
+        }
+        self.prev_kick_mags = kick_mags;
+
+        let (mean_flux, std_flux) = if self.flux_history.is_empty() {
+            (0.0, 0.0)
+        } else {
+            #[allow(clippy::cast_precision_loss)]
+            let n = self.flux_history.len() as f32;
+            let mean = self.flux_history.iter().sum::<f32>() / n;
+            let variance = self
+                .flux_history
+                .iter()
+                .map(|&x| {
+                    let d = x - mean;
+                    d * d
+                })
+                .sum::<f32>()
+                / n;
+            (mean, variance.sqrt())
+        };
+
+        let adaptive_threshold = mean_flux + BEAT_STD_MULT * std_flux + BEAT_FLUX_FLOOR;
+        let bass_dominant = kick_mag >= mid_energy * BEAT_BASS_TO_MID_RATIO;
+        let strong_kick_onset = kick_mag >= BEAT_MIN_KICK_MAG
+            && bass_dominant
+            && kick_flux > adaptive_threshold
+            && kick_flux > self.prev_kick_flux;
+
+        if self.beat_cooldown_frames > 0 {
+            self.beat_cooldown_frames -= 1;
+        }
+
+        if strong_kick_onset && self.beat_cooldown_frames == 0 {
+            let excess = ((kick_flux / adaptive_threshold.max(0.001)) - 1.0).clamp(0.0, 2.5);
+            let target_beat = (0.55 + excess * 0.25).clamp(0.55, 1.0);
+            self.beat_env = self.beat_env.max(target_beat);
+            self.beat_cooldown_frames = BEAT_COOLDOWN_FRAMES;
+        } else if strong_kick_onset && self.beat_cooldown_frames >= BEAT_COOLDOWN_FRAMES - 2 {
+            // Allow the initial 1–2 frames of a kick attack to reach its true peak without re-arming cooldown.
+            let excess = ((kick_flux / adaptive_threshold.max(0.001)) - 1.0).clamp(0.0, 2.5);
+            let target_beat = (0.55 + excess * 0.25).clamp(0.55, 1.0);
+            self.beat_env = self.beat_env.max(target_beat);
+        } else {
+            // Crisp exponential decay (~0.87 per 16 ms frame -> ~80 ms half-life).
+            self.beat_env *= 0.87;
+            if self.beat_env < 0.01 {
+                self.beat_env = 0.0;
+            }
+        }
+
+        self.prev_kick_flux = kick_flux;
+        if self.flux_history.len() >= BEAT_HISTORY_FRAMES {
+            self.flux_history.pop_front();
+        }
+        self.flux_history.push_back(kick_flux);
     }
 }
 
@@ -421,13 +479,13 @@ mod tests {
         let vocal_frame = vocal_analyzer.process(&vocal);
 
         assert!(
-            kick_frame.beat > 0.35,
-            "expected 75 Hz kick to trigger strong beat > 0.35, got {}",
+            kick_frame.beat > 0.50,
+            "expected 75 Hz kick to trigger strong beat > 0.50, got {}",
             kick_frame.beat
         );
         assert!(
-            vocal_frame.beat < 0.30,
-            "expected 1100 Hz vocal NOT to trigger full kick beat, got {}",
+            vocal_frame.beat < 0.05,
+            "expected 1100 Hz vocal NOT to trigger beat, got {}",
             vocal_frame.beat
         );
         assert!(
@@ -435,6 +493,73 @@ mod tests {
             "expected kick sub-bass bar ({}) > vocal sub-bass bar ({})",
             kick_frame.bars[0],
             vocal_frame.bars[0]
+        );
+    }
+
+    #[test]
+    fn vocal_intro_with_low_end_rumble_does_not_trigger_beat() {
+        let mut analyzer = BandAnalyzer::new();
+        for _ in 0..20 {
+            let _ = analyzer.process(&[0i16; HOP_SAMPLES]);
+        }
+
+        // Simulate a vintage vocal sample intro: strong 480 Hz + 1100 Hz vocals with soft 65 Hz vinyl/chest warmth.
+        let total = HOP_SAMPLES * 20;
+        let mixed: Vec<i16> = (0..total)
+            .map(|i| {
+                #[allow(clippy::cast_precision_loss)]
+                let t = (i as f32) / SAMPLE_RATE;
+                let vocal =
+                    (TAU * 480.0 * t).sin() * 14_000.0 + (TAU * 1_100.0 * t).sin() * 10_000.0;
+                let rumble = (TAU * 65.0 * t).sin() * 1_200.0;
+                #[allow(clippy::cast_possible_truncation)]
+                let s = (vocal + rumble).clamp(-32_000.0, 32_000.0) as i16;
+                s
+            })
+            .collect();
+
+        let mut max_beat = 0.0f32;
+        let mut max_bar = 0.0f32;
+        for chunk in mixed.chunks_exact(HOP_SAMPLES) {
+            let frame = analyzer.process(chunk);
+            max_beat = max_beat.max(frame.beat);
+            max_bar = frame.bars.iter().copied().fold(max_bar, f32::max);
+        }
+
+        assert!(
+            max_beat < 0.05,
+            "expected vocal intro with low rumble NOT to trigger beat glow, got max_beat={max_beat}"
+        );
+        assert!(
+            max_bar > 0.45,
+            "expected vocal intro to still animate waveform bars > 0.45, got {max_bar}"
+        );
+    }
+
+    #[test]
+    fn sustained_bass_triggers_once_then_decays() {
+        let mut analyzer = BandAnalyzer::new();
+        for _ in 0..10 {
+            let _ = analyzer.process(&[0i16; HOP_SAMPLES]);
+        }
+
+        // Sustained 75 Hz bass tone over 25 frames (~400 ms).
+        let bass = synth_tone(75.0, 20_000.0, HOP_SAMPLES * 25);
+        let mut peak_beat = 0.0f32;
+        let mut final_beat = 0.0f32;
+        for chunk in bass.chunks_exact(HOP_SAMPLES) {
+            let frame = analyzer.process(chunk);
+            peak_beat = peak_beat.max(frame.beat);
+            final_beat = frame.beat;
+        }
+
+        assert!(
+            peak_beat > 0.50,
+            "expected initial bass onset > 0.50, got {peak_beat}"
+        );
+        assert!(
+            final_beat < 0.25,
+            "expected sustained bass tone to decay instead of staying pinned, got {final_beat}"
         );
     }
 

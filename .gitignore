@@ -9,6 +9,7 @@ target/
 vendor/
 vendor.tar
 aprlrics-logo.png
+.agent/
 AGENTS.md
 BLUEPRINT.md
 debian/*

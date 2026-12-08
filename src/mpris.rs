@@ -1,6 +1,8 @@
 // SPDX-License-Identifier: MIT
 
 use std::collections::HashMap;
+use std::path::PathBuf;
+use std::process::Stdio;
 use std::time::{Duration, Instant};
 
 use cosmic::iced::futures::channel::mpsc;
@@ -244,6 +246,24 @@ fn player_sort_key(player: &PlayerSnapshot) -> (u8, u8, u8, &str) {
 }
 
 #[zbus::proxy(
+    interface = "org.mpris.MediaPlayer2",
+    default_path = "/org/mpris/MediaPlayer2",
+    assume_defaults = true
+)]
+trait MprisRoot {
+    fn raise(&self) -> zbus::Result<()>;
+
+    #[zbus(property)]
+    fn can_raise(&self) -> zbus::Result<bool>;
+
+    #[zbus(property)]
+    fn desktop_entry(&self) -> zbus::Result<String>;
+
+    #[zbus(property)]
+    fn identity(&self) -> zbus::Result<String>;
+}
+
+#[zbus::proxy(
     interface = "org.mpris.MediaPlayer2.Player",
     default_path = "/org/mpris/MediaPlayer2",
     assume_defaults = true
@@ -297,6 +317,372 @@ pub async fn send_command(bus_name: String, command: MediaCommand) -> Result<Opt
     // Give the player a brief moment to apply the command, then read fresh Position once.
     tokio::time::sleep(Duration::from_millis(120)).await;
     Ok(proxy.position().await.ok().map(micros_to_ms))
+}
+
+/// Raises/focuses the active MPRIS media player window (switching workspaces if needed).
+///
+/// 1. On COSMIC Wayland, uses `zcosmic_toplevel_manager_v1::activate` via `cosmic::cctk` to
+///    jump straight to the workspace hosting the player window and focus it.
+/// 2. Falls back to `org.mpris.MediaPlayer2.Raise()` and `gtk-launch <desktop_id>` if no
+///    matching Wayland toplevel is open (e.g. minimized to tray or non-COSMIC compositor).
+pub async fn raise_player(bus_name: String) -> Result<(), String> {
+    let conn = Connection::session()
+        .await
+        .map_err(|err| format!("session D-Bus connection failed: {err}"))?;
+    let dest = BusName::try_from(bus_name.as_str())
+        .map_err(|err| format!("invalid MPRIS bus name '{bus_name}': {err}"))?;
+    let proxy = MprisRootProxy::builder(&conn)
+        .destination(dest)
+        .map_err(|err| format!("failed to target MPRIS root '{bus_name}': {err}"))?
+        .cache_properties(CacheProperties::No)
+        .build()
+        .await
+        .map_err(|err| format!("failed to build MPRIS root proxy for '{bus_name}': {err}"))?;
+
+    let desktop_entry = proxy
+        .desktop_entry()
+        .await
+        .ok()
+        .map(|s| s.trim().to_owned())
+        .filter(|s| !s.is_empty());
+    let identity = proxy
+        .identity()
+        .await
+        .ok()
+        .map(|s| s.trim().to_owned())
+        .filter(|s| !s.is_empty());
+    let bus_hint = bus_name
+        .strip_prefix(MPRIS_PREFIX)
+        .and_then(|rest| rest.split('.').next())
+        .map(str::to_owned);
+
+    let mut hints = Vec::new();
+    if let Some(ref entry) = desktop_entry {
+        hints.push(entry.clone());
+        if let Some(desktop_id) = find_desktop_id(entry) {
+            hints.push(desktop_id.trim_end_matches(".desktop").to_owned());
+        }
+    }
+    if let Some(ref id) = identity {
+        hints.push(id.clone());
+    }
+    if let Some(ref hint) = bus_hint {
+        hints.push(hint.clone());
+    }
+
+    // 1. Primary path on COSMIC Wayland: activate the foreign toplevel directly so the
+    //    compositor switches to its workspace and focuses the window.
+    let activated_via_wayland = tokio::task::spawn_blocking(move || activate_cosmic_toplevel(&hints))
+        .await
+        .unwrap_or(false);
+    if activated_via_wayland {
+        return Ok(());
+    }
+
+    // 2. Fallback: MPRIS Raise() + desktop-entry activation (for tray-minimized or non-COSMIC).
+    let can_raise = proxy.can_raise().await.unwrap_or(true);
+    let raise_ok = if can_raise {
+        proxy.raise().await.is_ok()
+    } else {
+        false
+    };
+
+    let launch_hint = desktop_entry.or(bus_hint);
+    let is_dedicated = player_app_rank(&bus_name) == 2;
+    if (is_dedicated || !raise_ok)
+        && let Some(entry) = launch_hint
+        && let Some(desktop_id) = find_desktop_id(&entry)
+    {
+        let _ = tokio::process::Command::new("gtk-launch")
+            .arg(&desktop_id)
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .spawn();
+        return Ok(());
+    }
+
+    if raise_ok {
+        Ok(())
+    } else {
+        Err(format!("could not raise MPRIS player '{bus_name}'"))
+    }
+}
+
+mod cosmic_activate {
+    use std::os::fd::{FromRawFd, RawFd};
+    use std::os::unix::net::UnixStream;
+    use std::sync::{Mutex, OnceLock};
+
+    use cosmic::cctk::cosmic_protocols::toplevel_management::v1::client::zcosmic_toplevel_manager_v1;
+    use cosmic::cctk::sctk::registry::{ProvidesRegistryState, RegistryState};
+    use cosmic::cctk::sctk::seat::{Capability, SeatHandler, SeatState};
+    use cosmic::cctk::toplevel_info::{ToplevelInfoHandler, ToplevelInfoState};
+    use cosmic::cctk::toplevel_management::{ToplevelManagerHandler, ToplevelManagerState};
+    use cosmic::cctk::wayland_client::globals::registry_queue_init;
+    use cosmic::cctk::wayland_client::protocol::wl_seat;
+    use cosmic::cctk::wayland_client::{Connection as WlConnection, EventQueue, QueueHandle, WEnum};
+    use cosmic::cctk::wayland_protocols::ext::foreign_toplevel_list::v1::client::ext_foreign_toplevel_handle_v1;
+
+    struct ActivatorState {
+        registry_state: RegistryState,
+        seat_state: SeatState,
+        toplevel_info: ToplevelInfoState,
+        toplevel_manager: ToplevelManagerState,
+    }
+
+    struct Client {
+        conn: WlConnection,
+        queue: EventQueue<ActivatorState>,
+        state: ActivatorState,
+    }
+
+    static CLIENT: OnceLock<Mutex<Option<Client>>> = OnceLock::new();
+
+    impl ProvidesRegistryState for ActivatorState {
+        fn registry(&mut self) -> &mut RegistryState {
+            &mut self.registry_state
+        }
+        cosmic::cctk::sctk::registry_handlers![SeatState];
+    }
+
+    impl SeatHandler for ActivatorState {
+        fn seat_state(&mut self) -> &mut SeatState {
+            &mut self.seat_state
+        }
+        fn new_seat(
+            &mut self,
+            _conn: &WlConnection,
+            _qh: &QueueHandle<Self>,
+            _seat: wl_seat::WlSeat,
+        ) {
+        }
+        fn new_capability(
+            &mut self,
+            _conn: &WlConnection,
+            _qh: &QueueHandle<Self>,
+            _seat: wl_seat::WlSeat,
+            _capability: Capability,
+        ) {
+        }
+        fn remove_capability(
+            &mut self,
+            _conn: &WlConnection,
+            _qh: &QueueHandle<Self>,
+            _seat: wl_seat::WlSeat,
+            _capability: Capability,
+        ) {
+        }
+        fn remove_seat(
+            &mut self,
+            _conn: &WlConnection,
+            _qh: &QueueHandle<Self>,
+            _seat: wl_seat::WlSeat,
+        ) {
+        }
+    }
+
+    impl ToplevelInfoHandler for ActivatorState {
+        fn toplevel_info_state(&mut self) -> &mut ToplevelInfoState {
+            &mut self.toplevel_info
+        }
+        fn new_toplevel(
+            &mut self,
+            _conn: &WlConnection,
+            _qh: &QueueHandle<Self>,
+            _toplevel: &ext_foreign_toplevel_handle_v1::ExtForeignToplevelHandleV1,
+        ) {
+        }
+        fn update_toplevel(
+            &mut self,
+            _conn: &WlConnection,
+            _qh: &QueueHandle<Self>,
+            _toplevel: &ext_foreign_toplevel_handle_v1::ExtForeignToplevelHandleV1,
+        ) {
+        }
+        fn toplevel_closed(
+            &mut self,
+            _conn: &WlConnection,
+            _qh: &QueueHandle<Self>,
+            _toplevel: &ext_foreign_toplevel_handle_v1::ExtForeignToplevelHandleV1,
+        ) {
+        }
+    }
+
+    impl ToplevelManagerHandler for ActivatorState {
+        fn toplevel_manager_state(&mut self) -> &mut ToplevelManagerState {
+            &mut self.toplevel_manager
+        }
+        fn capabilities(
+            &mut self,
+            _conn: &WlConnection,
+            _qh: &QueueHandle<Self>,
+            _capabilities: Vec<
+                WEnum<zcosmic_toplevel_manager_v1::ZcosmicToplelevelManagementCapabilitiesV1>,
+            >,
+        ) {
+        }
+    }
+
+    cosmic::cctk::sctk::delegate_registry!(ActivatorState);
+    cosmic::cctk::sctk::delegate_seat!(ActivatorState);
+    cosmic::cctk::delegate_toplevel_info!(ActivatorState);
+    cosmic::cctk::delegate_toplevel_manager!(ActivatorState);
+
+    fn connect_privileged() -> Option<WlConnection> {
+        if let Ok(raw) = std::env::var("X_PRIVILEGED_WAYLAND_SOCKET")
+            && let Ok(fd) = raw.trim().parse::<RawFd>()
+        {
+            // SAFETY: `X_PRIVILEGED_WAYLAND_SOCKET` is a valid inherited Wayland socket fd
+            // passed by `cosmic-panel` when `X-HostWaylandDisplay=true` is set; we take
+            // ownership once inside `OnceLock` so it is never double-closed.
+            let stream = unsafe { UnixStream::from_raw_fd(fd) };
+            if let Ok(conn) = WlConnection::from_socket(stream) {
+                return Some(conn);
+            }
+        }
+        WlConnection::connect_to_env().ok()
+    }
+
+    fn init_client() -> Option<Client> {
+        let conn = connect_privileged()?;
+        let (globals, mut queue) = registry_queue_init::<ActivatorState>(&conn).ok()?;
+        let qh = queue.handle();
+
+        let registry_state = RegistryState::new(&globals);
+        let seat_state = SeatState::new(&globals, &qh);
+        let toplevel_info = ToplevelInfoState::try_new(&registry_state, &qh)?;
+        let toplevel_manager = ToplevelManagerState::try_new(&registry_state, &qh)?;
+
+        let mut state = ActivatorState {
+            registry_state,
+            seat_state,
+            toplevel_info,
+            toplevel_manager,
+        };
+
+        for _ in 0..3 {
+            queue.roundtrip(&mut state).ok()?;
+        }
+
+        Some(Client { conn, queue, state })
+    }
+
+    /// Uses COSMIC's privileged Wayland socket (`zcosmic_toplevel_info_v1` +
+    /// `zcosmic_toplevel_manager_v1`) to locate a running player window across all
+    /// workspaces and activate it.
+    pub fn activate(hints: &[String]) -> bool {
+        let lower_hints: Vec<String> = hints
+            .iter()
+            .map(|h| h.trim().to_ascii_lowercase())
+            .filter(|h| !h.is_empty())
+            .collect();
+        if lower_hints.is_empty() {
+            return false;
+        }
+
+        let mutex = CLIENT.get_or_init(|| Mutex::new(init_client()));
+        let Ok(mut guard) = mutex.lock() else {
+            return false;
+        };
+        let Some(client) = guard.as_mut() else {
+            return false;
+        };
+
+        // Flush any newly opened/closed toplevel events since the last activation.
+        if client.queue.roundtrip(&mut client.state).is_err() {
+            return false;
+        }
+
+        let Some(seat) = client.state.seat_state.seats().next() else {
+            return false;
+        };
+
+        // Prefer app_id match over title match so we focus the actual player app window.
+        let target = client
+            .state
+            .toplevel_info
+            .toplevels()
+            .filter_map(|info| {
+                let cosmic_handle = info.cosmic_toplevel.as_ref()?;
+                let app_lower = info.app_id.to_ascii_lowercase();
+                let title_lower = info.title.to_ascii_lowercase();
+                let score = if lower_hints.contains(&app_lower) {
+                    3u8
+                } else if lower_hints
+                    .iter()
+                    .any(|h| !app_lower.is_empty() && (app_lower.contains(h) || h.contains(&app_lower)))
+                {
+                    2u8
+                } else {
+                    u8::from(lower_hints.iter().any(|h| title_lower.contains(h)))
+                };
+                (score > 0).then_some((score, cosmic_handle.clone()))
+            })
+            .max_by_key(|(score, _)| *score)
+            .map(|(_, handle)| handle);
+
+        let Some(handle) = target else {
+            return false;
+        };
+
+        client.state.toplevel_manager.manager.activate(&handle, &seat);
+        let _ = client.conn.flush();
+        let _ = client.queue.roundtrip(&mut client.state);
+        true
+    }
+}
+
+fn activate_cosmic_toplevel(hints: &[String]) -> bool {
+    cosmic_activate::activate(hints)
+}
+
+/// Resolves an MPRIS `DesktopEntry` hint (e.g. `"spotify"`) to an installed `.desktop` ID
+/// (e.g. `"com.spotify.Client.desktop"` for Flatpak or `"spotify.desktop"` for native).
+fn find_desktop_id(hint: &str) -> Option<String> {
+    let hint_lower = hint
+        .trim()
+        .trim_end_matches(".desktop")
+        .to_ascii_lowercase();
+    if hint_lower.is_empty() {
+        return None;
+    }
+
+    let mut dirs = Vec::new();
+    if let Some(data_dir) = dirs::data_dir() {
+        dirs.push(data_dir.join("applications"));
+        dirs.push(data_dir.join("flatpak/exports/share/applications"));
+    }
+    dirs.push(PathBuf::from("/var/lib/flatpak/exports/share/applications"));
+    dirs.push(PathBuf::from("/usr/local/share/applications"));
+    dirs.push(PathBuf::from("/usr/share/applications"));
+
+    let exact_name = format!("{hint_lower}.desktop");
+    let mut partial_match: Option<String> = None;
+
+    for dir in dirs {
+        let Ok(entries) = std::fs::read_dir(dir) else {
+            continue;
+        };
+        for entry in entries.flatten() {
+            let file_name = entry.file_name();
+            let Some(name) = file_name.to_str() else {
+                continue;
+            };
+            let lower = name.to_ascii_lowercase();
+            if !lower.ends_with(".desktop") {
+                continue;
+            }
+            if lower == exact_name {
+                return Some(name.to_owned());
+            }
+            if partial_match.is_none() && lower.contains(&hint_lower) {
+                partial_match = Some(name.to_owned());
+            }
+        }
+    }
+
+    partial_match
 }
 
 /// One-shot post-track-start position calibration (1.2 s after track change)
