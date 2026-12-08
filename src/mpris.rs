@@ -132,6 +132,8 @@ pub struct PlayerSnapshot {
     pub metadata: TrackMetadata,
     /// Position in milliseconds, fetched only on track change, play/pause transition, or discovery.
     pub position_ms: Option<u64>,
+    /// Exact `Instant` when `position_ms` was sampled from D-Bus (eliminates scan/channel latency).
+    pub position_sampled_at: Option<Instant>,
 }
 
 /// Anti-looping timestamp interpolation clock.
@@ -295,6 +297,26 @@ pub async fn send_command(bus_name: String, command: MediaCommand) -> Result<Opt
     // Give the player a brief moment to apply the command, then read fresh Position once.
     tokio::time::sleep(Duration::from_millis(120)).await;
     Ok(proxy.position().await.ok().map(micros_to_ms))
+}
+
+/// One-shot post-track-start position calibration (1.2 s after track change)
+/// to correct initial Spotify/browser audio buffering drift without polling on a timer.
+pub async fn calibrate_position_after_start(
+    bus_name: String,
+    track_key: String,
+) -> Option<(String, u64, Instant)> {
+    tokio::time::sleep(Duration::from_millis(1_200)).await;
+    let conn = Connection::session().await.ok()?;
+    let dest = BusName::try_from(bus_name.as_str()).ok()?;
+    let proxy = MprisPlayerProxy::builder(&conn)
+        .destination(dest)
+        .ok()?
+        .cache_properties(CacheProperties::No)
+        .build()
+        .await
+        .ok()?;
+    let pos_ms = proxy.position().await.ok().map(micros_to_ms)?;
+    Some((track_key, pos_ms, Instant::now()))
 }
 
 /// Seeks the active player to `target_ms` via MPRIS `SetPosition` (falling back to relative `Seek`).
@@ -551,10 +573,13 @@ async fn read_player_snapshot(
         Some(prev) => prev.status != status || !prev.metadata.is_same_track(&metadata),
     };
 
-    let position_ms = if needs_position {
-        proxy.position().await.ok().map(micros_to_ms)
+    let (position_ms, position_sampled_at) = if needs_position {
+        match proxy.position().await.ok().map(micros_to_ms) {
+            Some(ms) => (Some(ms), Some(Instant::now())),
+            None => (None, None),
+        }
     } else {
-        None
+        (None, None)
     };
 
     cache.insert(
@@ -571,6 +596,7 @@ async fn read_player_snapshot(
         status,
         metadata,
         position_ms,
+        position_sampled_at,
     })
 }
 
@@ -664,6 +690,7 @@ mod tests {
                 ..Default::default()
             },
             position_ms: Some(0),
+            position_sampled_at: None,
         }
     }
 

@@ -44,13 +44,13 @@ pub enum MusicVibe {
 }
 
 impl MusicVibe {
-    /// Adaptive lyric fade duration (ms) matching the current track's energy.
+    /// Adaptive lyric fade duration (ms) — fast enough to be immediately legible on the beat.
     #[must_use]
     pub const fn lyric_fade_ms(self) -> f32 {
         match self {
-            Self::Calm => 480.0,
-            Self::Groove => 340.0,
-            Self::Hype => 210.0,
+            Self::Calm => 260.0,
+            Self::Groove => 200.0,
+            Self::Hype => 150.0,
         }
     }
 
@@ -58,9 +58,9 @@ impl MusicVibe {
     #[must_use]
     pub const fn morph_rate(self) -> f32 {
         match self {
-            Self::Calm => 0.11,
-            Self::Groove => 0.16,
-            Self::Hype => 0.24,
+            Self::Calm => 0.20,
+            Self::Groove => 0.26,
+            Self::Hype => 0.32,
         }
     }
 }

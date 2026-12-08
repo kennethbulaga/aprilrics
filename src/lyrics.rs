@@ -139,11 +139,12 @@ pub fn cache_key(query: &CleanQuery) -> String {
 
 /// Parses an LRC string into a sorted `Vec<LyricLine>`.
 ///
-/// Supports `[mm:ss.xx]`, `[mm:ss.xxx]`, `[mm:ss]`, and multiple timestamps per line.
-/// Ignores metadata tags such as `[ar:...]`, `[ti:...]`, `[offset:...]`.
+/// Supports `[mm:ss.xx]`, `[mm:ss.xxx]`, `[mm:ss]`, multiple timestamps per line,
+/// and the standard `[offset:±ms]` header tag.
 #[must_use]
 pub fn parse_lrc(lrc: &str) -> Vec<LyricLine> {
     let mut lines = Vec::new();
+    let mut header_offset_ms: i64 = 0;
 
     for raw_line in lrc.lines() {
         let mut rest = raw_line.trim();
@@ -158,6 +159,13 @@ pub fn parse_lrc(lrc: &str) -> Vec<LyricLine> {
                 timestamps.push(time_ms);
                 rest = &after_open[close_idx + 1..];
             } else {
+                if let Some(off_str) = tag
+                    .strip_prefix("offset:")
+                    .or_else(|| tag.strip_prefix("OFFSET:"))
+                    && let Ok(parsed) = off_str.trim().parse::<i64>()
+                {
+                    header_offset_ms = parsed;
+                }
                 break;
             }
         }
@@ -172,6 +180,18 @@ pub fn parse_lrc(lrc: &str) -> Vec<LyricLine> {
                 time_ms,
                 text: text.clone(),
             });
+        }
+    }
+
+    if header_offset_ms != 0 {
+        let mag = header_offset_ms.unsigned_abs();
+        for line in &mut lines {
+            // Standard LRC spec: positive [offset:+N] shifts lyrics earlier by N ms.
+            line.time_ms = if header_offset_ms > 0 {
+                line.time_ms.saturating_sub(mag)
+            } else {
+                line.time_ms.saturating_add(mag)
+            };
         }
     }
 

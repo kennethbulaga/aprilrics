@@ -8,10 +8,11 @@ use cosmic::cosmic_config::{self, CosmicConfigEntry};
 use cosmic::iced::advanced::text::{Ellipsize, EllipsizeHeightLimit, Wrapping};
 use cosmic::iced::alignment::{Horizontal, Vertical};
 use cosmic::iced::platform_specific::shell::wayland::commands::popup::{destroy_popup, get_popup};
+use cosmic::iced::gradient::Linear;
 use cosmic::iced::widget::{canvas, rich_text, span};
 use cosmic::iced::{
-    Alignment, Background, Border, Color, ContentFit, Length, Limits, Subscription, time,
-    window::Id,
+    Alignment, Background, Border, Color, ContentFit, Gradient, Length, Limits, Radians, Shadow,
+    Subscription, Vector, time, window::Id,
 };
 use cosmic::prelude::*;
 use cosmic::widget::{
@@ -29,6 +30,8 @@ use crate::mpris::{
 use crate::waveform::{WaveformCanvas, WaveformStyle};
 
 const LYRIC_SYNC_INTERVAL: Duration = Duration::from_millis(100);
+/// Standard visual anticipation lead (ms) so lyrics become readable right on the vocal attack.
+const VISUAL_LEAD_MS: u64 = 120;
 const MIN_PANEL_WIDTH: u32 = 140;
 const MAX_PANEL_WIDTH: u32 = 500;
 const PANEL_WIDTH_STEP: u32 = 20;
@@ -126,6 +129,7 @@ pub enum Message {
     CycleWaveformStyle(isize),
     CyclePlayer,
     MprisEvent(MprisEvent),
+    PositionCalibrated(Option<(String, u64, Instant)>),
     LyricsLoaded(LyricsResult),
     ArtworkLoaded(ArtworkResult),
     AudioLevels(AudioFrame),
@@ -179,12 +183,13 @@ impl AppModel {
             .is_none_or(|prev| !prev.is_same_track(&selected.metadata));
         let status_changed = self.playback_status != selected.status;
 
+        let sample_time = selected.position_sampled_at.unwrap_or(now);
         if player_changed || track_changed {
             self.clock
-                .sync(selected.position_ms.unwrap_or(0), selected.status, now);
+                .sync(selected.position_ms.unwrap_or(0), selected.status, sample_time);
         } else if status_changed {
             self.clock
-                .on_status_change(selected.status, selected.position_ms, now);
+                .on_status_change(selected.status, selected.position_ms, sample_time);
         }
 
         if selected.status != PlaybackStatus::Playing {
@@ -212,9 +217,18 @@ impl AppModel {
             self.active_lyrics_key = Some(key.clone());
 
             if !query.title.is_empty() && !self.not_found_cache.contains(&key) {
-                tasks.push(Task::perform(lyrics::fetch_lyrics(key, query), |result| {
+                tasks.push(Task::perform(lyrics::fetch_lyrics(key.clone(), query), |result| {
                     cosmic::Action::App(Message::LyricsLoaded(result))
                 }));
+            }
+
+            if selected.status == PlaybackStatus::Playing
+                && let Some(bus_name) = self.active_player.clone()
+            {
+                tasks.push(Task::perform(
+                    mpris::calibrate_position_after_start(bus_name, key),
+                    |res| cosmic::Action::App(Message::PositionCalibrated(res)),
+                ));
             }
         } else if status_changed {
             self.refresh_lyric_index(now);
@@ -237,7 +251,10 @@ impl AppModel {
     }
 
     fn effective_position_ms(&self, now: Instant) -> u64 {
-        let pos_ms = self.clock.current_position_ms(now);
+        let pos_ms = self
+            .clock
+            .current_position_ms(now)
+            .saturating_add(VISUAL_LEAD_MS);
         let offset = self.config.lyric_offset_ms.unsigned_abs();
         if self.config.lyric_offset_ms >= 0 {
             pos_ms.saturating_add(offset)
@@ -314,7 +331,7 @@ impl AppModel {
         let duration_ms = self.audio_frame.vibe.lyric_fade_ms();
         let t = (elapsed_ms / duration_ms).clamp(0.0, 1.0);
         let eased = 1.0 - (1.0 - t).powi(3);
-        0.08 + 0.92 * eased
+        0.22 + 0.78 * eased
     }
 
     fn active_album_tint(&self) -> Option<Color> {
@@ -728,6 +745,41 @@ impl AppModel {
             "media-playback-start-symbolic"
         };
 
+        let play_beat = if self.playback_status == PlaybackStatus::Playing {
+            self.audio_frame.beat.clamp(0.0, 1.0)
+        } else {
+            0.0
+        };
+        let play_tint = self.active_album_tint();
+
+        let play_btn_wrapped = container(
+            button::icon(icon::from_name(play_pause_icon))
+                .icon_size(20)
+                .padding(8)
+                .class(cosmic::theme::Button::Suggested)
+                .on_press(Message::MediaAction(MediaCommand::PlayPause)),
+        )
+        .padding(2)
+        .class(cosmic::theme::Container::Custom(Box::new(move |theme| {
+            let base = play_tint.unwrap_or_else(|| Color::from(theme.cosmic().accent_color()));
+            let halo_alpha = (play_beat * 0.55).clamp(0.0, 0.65);
+            container::Style {
+                background: Some(Background::Color(Color {
+                    a: (play_beat * 0.16).clamp(0.0, 0.20),
+                    ..base
+                })),
+                border: Border {
+                    color: Color {
+                        a: halo_alpha,
+                        ..base
+                    },
+                    width: 1.5,
+                    radius: 999.0.into(),
+                },
+                ..Default::default()
+            }
+        })));
+
         let controls = Row::new()
             .width(Length::Fill)
             .align_y(Vertical::Center)
@@ -741,13 +793,7 @@ impl AppModel {
                             .icon_size(18)
                             .on_press(Message::MediaAction(MediaCommand::Previous)),
                     )
-                    .push(
-                        button::icon(icon::from_name(play_pause_icon))
-                            .icon_size(20)
-                            .padding(8)
-                            .class(cosmic::theme::Button::Suggested)
-                            .on_press(Message::MediaAction(MediaCommand::PlayPause)),
-                    )
+                    .push(play_btn_wrapped)
                     .push(
                         button::icon(icon::from_name("media-skip-forward-symbolic"))
                             .icon_size(18)
@@ -777,24 +823,54 @@ impl AppModel {
         container(body)
             .padding([14, 18])
             .width(Length::Fixed(376.0))
-            .height(Length::Fixed(256.0))
+            .height(Length::Fixed(260.0))
             .class(cosmic::theme::Container::Custom(Box::new(move |theme| {
                 let cosmic = theme.cosmic();
                 let base_bg = Color::from(cosmic.bg_component_color());
-                let bg = album_tint.map_or(base_bg, |tint| blend_rgb(base_bg, tint, 0.14));
+                let on_bg = Color::from(cosmic.on_bg_color());
+                // 3-stop vertical tactile glass bevel: subtle overhead specular rim -> album-tinted body -> deep grounded bottom.
+                let tinted_mid = album_tint
+                    .map_or(base_bg, |tint| blend_rgb(base_bg, tint, 0.16 + play_beat * 0.08));
+                let top_sheen = blend_rgb(tinted_mid, on_bg, 0.08 + play_beat * 0.04);
+                let bot_depth = blend_rgb(
+                    album_tint.map_or(base_bg, |tint| blend_rgb(base_bg, tint, 0.06)),
+                    Color::BLACK,
+                    0.22,
+                );
+                let grad = Gradient::Linear(
+                    Linear::new(Radians(std::f32::consts::PI))
+                        .add_stop(0.0, top_sheen)
+                        .add_stop(0.28, tinted_mid)
+                        .add_stop(1.0, bot_depth),
+                );
                 let border_color = if let Some(tint) = album_tint {
-                    Color { a: 0.30, ..tint }
+                    Color {
+                        a: (0.28 + play_beat * 0.36).clamp(0.0, 0.70),
+                        ..tint
+                    }
                 } else {
-                    let mut c = Color::from(cosmic.on_bg_color());
-                    c.a *= 0.14;
+                    let mut c = Color::from(cosmic.accent_color());
+                    c.a = (0.16 + play_beat * 0.30).clamp(0.0, 0.50);
                     c
                 };
+                let shadow_color = album_tint.map_or_else(
+                    || Color::from_rgba(0.0, 0.0, 0.0, 0.42),
+                    |tint| Color {
+                        a: (0.18 + play_beat * 0.22).clamp(0.0, 0.45),
+                        ..tint
+                    },
+                );
                 container::Style {
-                    background: Some(Background::Color(bg)),
+                    background: Some(Background::Gradient(grad)),
                     border: Border {
                         color: border_color,
                         width: 1.0,
                         radius: 22.0.into(),
+                    },
+                    shadow: Shadow {
+                        color: shadow_color,
+                        offset: Vector::new(0.0, 6.0),
+                        blur_radius: 18.0 + play_beat * 6.0,
                     },
                     ..Default::default()
                 }
@@ -1014,6 +1090,7 @@ impl cosmic::Application for AppModel {
     /// Draws the panel applet button:
     /// - Idle: Aprilrics logo (or hidden if `show_when_idle == false`)
     /// - Active: `[Album Photo] [Fixed-width 1-line synced lyric] [Audio-reactive wavy bars]`
+    #[allow(clippy::too_many_lines)]
     fn view(&self) -> Element<'_, Self::Message> {
         let size = self.core.applet.suggested_size(true);
         let padding = self.core.applet.suggested_padding(true);
@@ -1044,20 +1121,69 @@ impl cosmic::Application for AppModel {
 
         let is_paused = self.playback_status != PlaybackStatus::Playing;
         let fade_alpha = self.panel_lyric_fade_alpha();
+        let beat = if is_paused {
+            0.0
+        } else {
+            self.audio_frame.beat.clamp(0.0, 1.0)
+        };
+        let album_tint = self.active_album_tint();
 
-        let leading: Element<'_, Self::Message> = if let Some(handle) = &self.album_art {
+        // Physical beat-synced album cover bounce inside a FIXED box (zero layout shift!).
+        let art_box_px = art_px + 2.0;
+        let dyn_art_px = ((art_px - 2.5) + beat * 3.5).clamp(10.0, art_px + 1.0);
+
+        let leading_img: Element<'_, Self::Message> = if let Some(handle) = &self.album_art {
             image(handle.clone())
-                .width(Length::Fixed(art_px))
-                .height(Length::Fixed(art_px))
+                .width(Length::Fixed(dyn_art_px))
+                .height(Length::Fixed(dyn_art_px))
                 .content_fit(ContentFit::Cover)
                 .into()
         } else {
             image(self.logo_handle.clone())
-                .width(Length::Fixed(art_px))
-                .height(Length::Fixed(art_px))
+                .width(Length::Fixed(dyn_art_px))
+                .height(Length::Fixed(dyn_art_px))
                 .content_fit(ContentFit::Contain)
                 .into()
         };
+
+        let leading: Element<'_, Self::Message> = container(leading_img)
+            .width(Length::Fixed(art_box_px))
+            .height(Length::Fixed(art_box_px))
+            .align_x(Horizontal::Center)
+            .align_y(Vertical::Center)
+            .class(cosmic::theme::Container::Custom(Box::new(move |theme| {
+                let glow = album_tint
+                    .unwrap_or_else(|| Color::from(theme.cosmic().accent_color()));
+                let ring_alpha = if is_paused {
+                    0.0
+                } else {
+                    (0.18 + beat * 0.80).clamp(0.0, 0.98)
+                };
+                container::Style {
+                    border: Border {
+                        color: Color {
+                            a: ring_alpha,
+                            ..glow
+                        },
+                        width: 1.5,
+                        radius: 5.0.into(),
+                    },
+                    shadow: Shadow {
+                        color: Color {
+                            a: if is_paused {
+                                0.0
+                            } else {
+                                (0.20 + beat * 0.45).clamp(0.0, 0.65)
+                            },
+                            ..glow
+                        },
+                        offset: Vector::new(0.0, 1.0),
+                        blur_radius: 5.0 + beat * 4.0,
+                    },
+                    ..Default::default()
+                }
+            })))
+            .into();
 
         let fixed_width = f32::from(
             u16::try_from(
@@ -1074,7 +1200,7 @@ impl cosmic::Application for AppModel {
         let morph = self.melody_morph.clamp(0.0, 1.0);
         let wave_h = art_px.max(16.0) - 2.0;
 
-        let content = if morph >= 0.99 {
+        let inner_row = if morph >= 0.99 {
             // Fully morphed into full-pill melody visualizer.
             let full_wave = self.view_waveform_canvas(full_wave_w, wave_h);
             Row::new()
@@ -1089,13 +1215,15 @@ impl cosmic::Application for AppModel {
             // keeping total pill width 100% constant (zero layout shift!).
             let wave_w = compact_wave_w + (full_wave_w - compact_wave_w) * morph;
             let text_w = (full_wave_w - wave_w - pad_f).max(0.0);
-            let display_text = panel_text
-                .unwrap_or_else(|| self.last_panel_label.clone());
+            let display_text = panel_text.unwrap_or_else(|| self.last_panel_label.clone());
 
             let active_theme = cosmic::theme::active();
-            let mut label_color = Color::from(active_theme.cosmic().on_bg_color());
+            let base_text = Color::from(active_theme.cosmic().on_bg_color());
+            let glow_target = album_tint
+                .unwrap_or_else(|| Color::from(active_theme.cosmic().accent_color()));
+            let mut label_color = blend_rgb(base_text, glow_target, beat * 0.22);
             let visibility = (1.0 - morph).clamp(0.0, 1.0);
-            label_color.a *= (if is_paused { 0.55 } else { fade_alpha }) * visibility;
+            label_color.a = ((if is_paused { 0.55 } else { fade_alpha }) * visibility).clamp(0.0, 1.0);
 
             let waveform = self.view_waveform_canvas(wave_w, wave_h);
 
@@ -1123,6 +1251,67 @@ impl cosmic::Application for AppModel {
                     .push(waveform)
             }
         };
+
+        // Tactile 3-stop vertical glass pill (top specular highlight -> album-tinted core -> deep bottom).
+        let content = container(inner_row).class(cosmic::theme::Container::Custom(Box::new(
+            move |theme| {
+                let cosmic = theme.cosmic();
+                let glow = album_tint
+                    .unwrap_or_else(|| Color::from(cosmic.accent_color()));
+                let on_bg = Color::from(cosmic.on_bg_color());
+                let top_highlight = blend_rgb(glow, on_bg, 0.35);
+                let top_alpha = if is_paused {
+                    0.0
+                } else {
+                    (0.14 + beat * 0.26).clamp(0.0, 0.42)
+                };
+                let mid_alpha = if is_paused {
+                    0.0
+                } else {
+                    (0.06 + beat * 0.20).clamp(0.0, 0.26)
+                };
+                let bot_alpha = if is_paused {
+                    0.0
+                } else {
+                    (0.02 + beat * 0.08).clamp(0.0, 0.12)
+                };
+                let border_alpha = if is_paused {
+                    0.0
+                } else {
+                    (0.14 + beat * 0.66).clamp(0.0, 0.80)
+                };
+                let grad = Gradient::Linear(
+                    Linear::new(Radians(std::f32::consts::PI))
+                        .add_stop(0.0, Color { a: top_alpha, ..top_highlight })
+                        .add_stop(0.35, Color { a: mid_alpha, ..glow })
+                        .add_stop(1.0, Color { a: bot_alpha, ..Color::BLACK }),
+                );
+                container::Style {
+                    background: Some(Background::Gradient(grad)),
+                    border: Border {
+                        color: Color {
+                            a: border_alpha,
+                            ..glow
+                        },
+                        width: 1.5,
+                        radius: 12.0.into(),
+                    },
+                    shadow: Shadow {
+                        color: Color {
+                            a: if is_paused {
+                                0.0
+                            } else {
+                                (0.08 + beat * 0.32).clamp(0.0, 0.42)
+                            },
+                            ..glow
+                        },
+                        offset: Vector::new(0.0, 1.0),
+                        blur_radius: 6.0 + beat * 6.0,
+                    },
+                    ..Default::default()
+                }
+            },
+        )));
 
         let panel_button = button::custom(content)
             .width(Length::Shrink)
@@ -1250,6 +1439,15 @@ impl cosmic::Application for AppModel {
                     }
                 }
             }
+            Message::PositionCalibrated(Some((track_key, pos_ms, sampled_at))) => {
+                if self.active_lyrics_key.as_deref() == Some(track_key.as_str())
+                    && self.playback_status == PlaybackStatus::Playing
+                    && self.dragging_pos_ms.is_none()
+                {
+                    self.clock.sync(pos_ms, self.playback_status, sampled_at);
+                    self.refresh_lyric_index(Instant::now());
+                }
+            }
             Message::LyricsLoaded(result) => {
                 if self.active_lyrics_key.as_deref() != Some(result.cache_key.as_str()) {
                     return Task::none();
@@ -1304,7 +1502,9 @@ impl cosmic::Application for AppModel {
                 self.current_phrase_index = 0;
                 self.refresh_lyric_index(now);
             }
-            Message::MediaCommandFinished(Ok(None)) | Message::SeekFinished(Ok(_)) => {}
+            Message::PositionCalibrated(None)
+            | Message::MediaCommandFinished(Ok(None))
+            | Message::SeekFinished(Ok(_)) => {}
             Message::SeekPreview(target_ms) => {
                 self.dragging_pos_ms = Some(target_ms);
             }
@@ -1364,8 +1564,8 @@ impl cosmic::Application for AppModel {
                     popup_settings.positioner.size_limits = Limits::NONE
                         .max_width(384.0)
                         .min_width(376.0)
-                        .min_height(256.0)
-                        .max_height(268.0);
+                        .min_height(260.0)
+                        .max_height(272.0);
                     get_popup(popup_settings)
                 };
             }

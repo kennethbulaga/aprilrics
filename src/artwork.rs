@@ -145,11 +145,20 @@ fn extract_dominant_color(bytes: &[u8]) -> Option<Color> {
         return None;
     }
 
-    Some(Color::from_rgb(
-        (r_sum / weight_sum).clamp(0.0, 1.0),
-        (g_sum / weight_sum).clamp(0.0, 1.0),
-        (b_sum / weight_sum).clamp(0.0, 1.0),
-    ))
+    let mut r = (r_sum / weight_sum).clamp(0.0, 1.0);
+    let mut g = (g_sum / weight_sum).clamp(0.0, 1.0);
+    let mut b = (b_sum / weight_sum).clamp(0.0, 1.0);
+
+    // Lift dark album covers so their hue glows vibrantly against dark COSMIC panels.
+    let max_ch = r.max(g).max(b);
+    if max_ch > 0.05 && max_ch < 0.78 {
+        let lift = 0.78 / max_ch;
+        r = (r * lift).min(1.0);
+        g = (g * lift).min(1.0);
+        b = (b * lift).min(1.0);
+    }
+
+    Some(Color::from_rgb(r, g, b))
 }
 
 fn artwork_cache_path(url: &str) -> Option<PathBuf> {
