@@ -1,12 +1,19 @@
-# Aprilrics
+<p align="center">
+  <img src="resources/icons/hicolor/128x128/apps/dev.kennethbulaga.Aprilrics.png" alt="Aprilrics logo" width="96" height="96" />
+</p>
 
-A lightweight, native **COSMIC™ desktop panel applet** written in Rust (`libcosmic`) inspired by Dynamic Island. Aprilrics displays real-time synced lyrics, album artwork, and an audio-reactive waveform directly in your COSMIC panel for any MPRIS-compatible media player (Spotify, Brave, Chrome, Firefox, Rhythmbox, etc.).
+<h1 align="center">Aprilrics</h1>
+
+<p align="center">
+  A lightweight, native <strong>COSMIC™ desktop panel applet</strong> written in Rust (<code>libcosmic</code>) inspired by Dynamic Island.<br/>
+  Displays real-time synced lyrics, album artwork, and an audio-reactive waveform directly in your COSMIC panel for any MPRIS-compatible media player.
+</p>
 
 ## Screenshots
 
 | Expanded Dynamic Island Popup | Full-Pill Melody Visualizer |
 | :---: | :---: |
-| ![Aprilrics Dynamic Island Popup](resources/screenshots/dynamic-island-popup.jpg) | ![Aprilrics Melody Visualizer](resources/screenshots/melody-panel.jpg) |
+| ![Aprilrics Dynamic Island Popup](resources/screenshots/dynamic-island-popup.png) | ![Aprilrics Melody Visualizer](resources/screenshots/melody-panel.png) |
 
 ## Features
 
