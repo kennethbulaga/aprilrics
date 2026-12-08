@@ -1,6 +1,6 @@
 [package]
 name = "aprilrics"
-version = "0.1.1"
+version = "1.0.0"
 edition = "2024"
 license = "MIT"
 description = "Real-time synced lyrics applet for the COSMIC desktop panel"

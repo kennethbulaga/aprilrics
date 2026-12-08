@@ -9,7 +9,11 @@ use crate::mpris::TrackMetadata;
 
 const LRCLIB_GET_URL: &str = "https://lrclib.net/api/get";
 const LRCLIB_SEARCH_URL: &str = "https://lrclib.net/api/search";
-const USER_AGENT: &str = "Aprilrics/0.1.0 (https://github.com/kennethbulaga/aprilrics)";
+const USER_AGENT: &str = concat!(
+    "Aprilrics/",
+    env!("CARGO_PKG_VERSION"),
+    " (https://github.com/kennethbulaga/aprilrics)"
+);
 const HTTP_TIMEOUT: Duration = Duration::from_secs(8);
 
 const NOISE_KEYWORDS: &[&str] = &[

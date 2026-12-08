@@ -6,7 +6,11 @@ use std::time::Duration;
 use cosmic::iced::Color;
 use cosmic::widget::image::Handle;
 
-const USER_AGENT: &str = "Aprilrics/0.1.0 (https://github.com/kennethbulaga/aprilrics)";
+const USER_AGENT: &str = concat!(
+    "Aprilrics/",
+    env!("CARGO_PKG_VERSION"),
+    " (https://github.com/kennethbulaga/aprilrics)"
+);
 const HTTP_TIMEOUT: Duration = Duration::from_secs(8);
 const MAX_ARTWORK_BYTES: usize = 8 * 1024 * 1024;
 
