@@ -5,27 +5,26 @@
 <h1 align="center">Aprilrics</h1>
 
 <p align="center">
-  A lightweight, native <strong>COSMIC™ desktop panel applet</strong> written in Rust (<code>libcosmic</code>) inspired by Dynamic Island.<br/>
-  Displays real-time synced lyrics, album artwork, and an audio-reactive waveform directly in your COSMIC panel for any MPRIS-compatible media player.
+  A COSMIC desktop panel applet written in Rust (<code>libcosmic</code>) that puts live synced lyrics, album art, and an audio-reactive waveform in your top bar for any MPRIS media player.
 </p>
 
 ## Screenshots
 
-| Dynamic Island Popup | Panel & Melody Visualizer | Applet Settings |
+| Popup | Panel and melody view | Settings |
 | :---: | :---: | :---: |
 | ![Aprilrics Dynamic Island Popup](resources/screenshots/dynamic-island-popup.png) | ![Aprilrics Melody Visualizer](resources/screenshots/melody-panel.png) | ![Aprilrics Settings](resources/screenshots/settings-popup.png) |
 
-## Features
+## What it does
 
-- **Dynamic Island Panel Pill:** Tactile 3-stop vertical glass pill with fixed width (`[Album Art] [1-line synced lyric] [Live 60 FPS waveform]`) so neighboring applets never shift. Long lyric lines split cleanly at clause/word boundaries into strictly monotonic timed phrases, and during intros or melody breaks the waveform smoothly morphs across the full pill width.
-- **Beat-Reactive Groove & Album Ambient Glow:** Extracts a luminance-lifted dominant color from each album cover for a tactile glowing pill halo, physical fixed-box album cover beat bounce, and subtle popup glass tinting (toggleable in Settings).
-- **4 Selectable GPU Vector Waveforms:** Choose between **Dotted** (mirrored LED matrix), **Wave** (dual-layer harmonic sine), **Ribbon** (fluid filled silhouette), and **Bars** (rounded equalizer with peak caps) — powered by an overlapping 1024-sample Hann DFT (`50–100 Hz` kick-drum onset detection + soft solo-piano sensitivity).
-- **Dynamic Island Expanded Popup:** Fixed-size rounded glass card centered directly under the applet with album art, track/artist header, multi-player switcher (when 2+ players are open), 3-line karaoke-highlighted synced lyrics (click previous/next lines to seek), drag-and-release seek slider, and `Previous / Play-Pause / Next` controls.
-- **Precision Sync & Zero Idle CPU:** Event-driven `zbus` MPRIS listener (`PropertiesChanged`, `Seeked`, `NameOwnerChanged`) with exact D-Bus sample timestamps, one-shot post-start calibration, standard LRC `[offset:±ms]` support, and adaptive **Calm / Groove / Hype** transitions. The lyric ticker and `parec` audio monitor run **only** while media is actively playing.
-- **LRCLIB + Local Cache:** Sanitizes YouTube/browser titles automatically, queries [LRCLIB](https://lrclib.net) (`/api/get` with `/api/search` fallback), and caches `.lrc` files and album art under `$XDG_CACHE_HOME/aprilrics/`.
-- **Native COSMIC Theme & Config:** Built with `libcosmic` and `cosmic-theme` semantic tokens; persists panel width, lyric timing offset, waveform style, album glow, and idle visibility via `cosmic-config`.
+- Shows album art, one line of synced lyrics, and a 60 FPS waveform inside a fixed-width panel pill so neighboring applets do not shift around. Long lines split at clause or word boundaries, and during intros or instrumental breaks the waveform expands across the pill.
+- Pulls a dominant color from the current album cover for a subtle beat-reactive glow on the pill, cover border, and popup. You can turn this off in settings.
+- Includes four vector waveform styles (Dotted, Wave, Ribbon, and Bars) driven by an overlapping 1024-sample Hann DFT with 50 to 100 Hz kick detection and low-level sensitivity for solo piano or acoustic tracks.
+- Clicking the pill opens a fixed-size popup centered under the applet with track info, a player switcher when more than one MPRIS player is running, three lines of karaoke-highlighted lyrics (click the previous or next line to jump there), a drag-and-release seek bar, and Previous / Play-Pause / Next buttons.
+- Listens to MPRIS over D-Bus (`zbus`) for `PropertiesChanged`, `Seeked`, and `NameOwnerChanged`, calibrates playback position once after a track starts, and respects LRC `[offset]` headers. The lyric ticker and `parec` audio capture only run while audio is playing.
+- Cleans common YouTube and browser noise from track titles before querying [LRCLIB](https://lrclib.net) (`/api/get` with `/api/search` fallback), then caches `.lrc` files and album art in `$XDG_CACHE_HOME/aprilrics/`.
+- Uses `cosmic-theme` tokens and saves panel width, lyric timing offset, waveform style, album glow, and idle visibility through `cosmic-config`.
 
-## Build Dependencies (Pop!_OS / Ubuntu)
+## Build dependencies (Pop!_OS / Ubuntu)
 
 ```bash
 sudo apt update && sudo apt install -y \
@@ -33,16 +32,16 @@ sudo apt update && sudo apt install -y \
   libfreetype-dev libxkbcommon-dev pkgconf libssl-dev
 ```
 
-## Build & Install
+## Build and install
 
 ```bash
 just build-release
 sudo just install
 ```
 
-Then open **COSMIC Settings → Desktop → Panel → Configure panel applets** and add **Aprilrics** to your panel.
+Open COSMIC Settings, go to Desktop > Panel > Configure panel applets, and add Aprilrics.
 
-To reload after an update:
+To reload after rebuilding:
 
 ```bash
 sudo just install && pkill aprilrics
@@ -54,7 +53,7 @@ To uninstall:
 sudo just uninstall
 ```
 
-## Development Checks
+## Checks
 
 ```bash
 just check
@@ -63,4 +62,4 @@ cargo test
 
 ## License
 
-MIT — see [LICENSE](LICENSE).
+MIT. See [LICENSE](LICENSE).
