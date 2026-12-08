@@ -1,0 +1,34 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<component type="desktop-application">
+  <id>dev.kennethbulaga.Aprilrics</id>
+  <metadata_license>CC0-1.0</metadata_license>
+  <project_license>MIT</project_license>
+  <name>Aprilrics</name>
+  <summary>Real-time synced lyrics applet for the COSMIC desktop panel</summary>
+  <icon type="remote" width="256" height="256" scale="1">
+    https://github.com/kennethbulaga/aprilrics/raw/main/resources/icons/hicolor/256x256/apps/dev.kennethbulaga.Aprilrics.png
+  </icon>
+  <url type="vcs-browser">https://github.com/kennethbulaga/aprilrics</url>
+  <launchable type="desktop-id">dev.kennethbulaga.Aprilrics.desktop</launchable>
+  <provides>
+    <id>com.system76.CosmicApplet</id>
+    <binaries>
+      <binary>aprilrics</binary>
+    </binaries>
+  </provides>
+  <requires>
+    <display_length compare="ge">360</display_length>
+  </requires>
+  <supports>
+    <control>keyboard</control>
+    <control>pointing</control>
+    <control>touch</control>
+  </supports>
+  <categories>
+    <category>COSMIC</category>
+  </categories>
+  <keywords>
+    <keyword>COSMIC</keyword>
+  </keywords>
+  <content_rating type="oars-1.1" />
+</component>
