@@ -596,11 +596,17 @@ pub async fn fetch_lyrics(key: String, query: CleanQuery) -> LyricsResult {
     }
 }
 
+fn can_use_lrclib_get(query: &CleanQuery) -> bool {
+    !query.artist.is_empty()
+        && !query.album.is_empty()
+        && query.duration_secs.is_some_and(|d| d > 0)
+}
+
 async fn fetch_from_lrclib(
     client: &reqwest::Client,
     query: &CleanQuery,
 ) -> Result<Option<String>, String> {
-    if !query.artist.is_empty()
+    if can_use_lrclib_get(query)
         && let Some(lrc) = query_lrclib_get(client, query).await?
     {
         return Ok(Some(lrc));
@@ -631,7 +637,10 @@ async fn query_lrclib_get(
         .await
         .map_err(|err| format!("LRCLIB /api/get request failed: {err}"))?;
 
-    if response.status() == reqwest::StatusCode::NOT_FOUND {
+    if matches!(
+        response.status(),
+        reqwest::StatusCode::NOT_FOUND | reqwest::StatusCode::BAD_REQUEST
+    ) {
         return Ok(None);
     }
     if !response.status().is_success() {
@@ -666,7 +675,10 @@ async fn query_lrclib_search(
         .await
         .map_err(|err| format!("LRCLIB /api/search request failed: {err}"))?;
 
-    if response.status() == reqwest::StatusCode::NOT_FOUND {
+    if matches!(
+        response.status(),
+        reqwest::StatusCode::NOT_FOUND | reqwest::StatusCode::BAD_REQUEST
+    ) {
         return Ok(None);
     }
     if !response.status().is_success() {
@@ -1068,5 +1080,29 @@ mod tests {
             phrase_vocal_weight(pause_heavy),
             phrase_vocal_weight(short_fast)
         );
+    }
+
+    #[test]
+    fn lrclib_get_requires_artist_album_and_positive_duration() {
+        let complete = CleanQuery {
+            title: "Midnight City".to_owned(),
+            artist: "M83".to_owned(),
+            album: "Hurry Up, We're Dreaming".to_owned(),
+            duration_secs: Some(243),
+        };
+        assert!(can_use_lrclib_get(&complete));
+
+        assert!(!can_use_lrclib_get(&CleanQuery {
+            album: String::new(),
+            ..complete.clone()
+        }));
+        assert!(!can_use_lrclib_get(&CleanQuery {
+            duration_secs: None,
+            ..complete.clone()
+        }));
+        assert!(!can_use_lrclib_get(&CleanQuery {
+            duration_secs: Some(0),
+            ..complete
+        }));
     }
 }
