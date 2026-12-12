@@ -21,7 +21,7 @@
 - Includes four vector waveform styles (Dotted, Wave, Ribbon, and Bars) driven by an overlapping 1024-sample Hann DFT with half-wave rectified 50 to 100 Hz spectral-flux kick detection, sub-bass vocal rejection, and a 144 ms refractory lockout so vocal intros stay calm while drops punch cleanly.
 - Clicking the pill opens a fixed-size popup centered under the applet with track info (click the album art or title to jump straight to the player's workspace and focus its window via COSMIC's toplevel protocol), a player switcher when more than one MPRIS player is running, three lines of karaoke-highlighted lyrics (click the previous or next line to jump there), a drag-and-release seek bar, and Previous / Play-Pause / Next buttons.
 - Listens to MPRIS over D-Bus (`zbus`) for `PropertiesChanged`, `Seeked`, and `NameOwnerChanged`, calibrates playback position once after a track starts, respects LRC `[offset]` headers, and strips Enhanced LRC inline word tags. The lyric ticker and `parec` audio capture only run while audio is playing.
-- Cleans common YouTube and browser noise from track titles before querying [LRCLIB](https://lrclib.net) (`/api/get` with `/api/search` fallback), then caches `.lrc` files and album art in `$XDG_CACHE_HOME/aprilrics/`.
+- Cleans common YouTube and browser noise from track titles before querying [LRCLIB](https://lrclib.net) (`/api/get` when artist, album, and duration are known, with `/api/search` as fallback), then caches `.lrc` files and album art in `$XDG_CACHE_HOME/aprilrics/`.
 - Uses `cosmic-theme` tokens and saves panel width, lyric timing offset, waveform style, album glow, and idle visibility through `cosmic-config`.
 
 ## Build dependencies (Pop!_OS / Ubuntu)
